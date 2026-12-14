@@ -1,6 +1,6 @@
-//! Experimental AVFoundation output for the default Bluetooth route on Apple silicon.
+//! Experimental AVFoundation output for the selected Bluetooth output on Apple silicon.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,9 +16,37 @@ use super::Bridge;
 pub(super) const LATENCY_MS: u32 = 400;
 const PUMP_INTERVAL: Duration = Duration::from_millis(4);
 const STALL_LIMIT: Duration = Duration::from_secs(5);
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct Recovery {
+    pub(super) failed: Arc<AtomicBool>,
+    retry_at: Option<Instant>,
+}
+
+impl Recovery {
+    pub(super) fn can_open(&mut self, route_changed: bool, now: Instant) -> bool {
+        let failed = self.failed.swap(false, Ordering::AcqRel);
+        if route_changed {
+            self.retry_at = None;
+        } else if failed {
+            // Let the regular output play while Bluetooth and the renderer settle.
+            self.retry_at = Some(now + RETRY_DELAY);
+        }
+        if self.retry_at.is_some_and(|at| at > now) {
+            return false;
+        }
+        self.retry_at = None;
+        true
+    }
+
+    pub(super) fn retry_due(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|at| now >= at)
+    }
+}
 
 unsafe extern "C" {
-    fn ytm_spatial_open(sample_rate: i32) -> *mut c_void;
+    fn ytm_spatial_open(sample_rate: i32, uid: *const c_char) -> *mut c_void;
     fn ytm_spatial_flush(handle: *mut c_void);
     fn ytm_spatial_capacity(handle: *mut c_void) -> i32;
     fn ytm_spatial_enqueue(handle: *mut c_void, samples: *const f32, frames: u32) -> bool;
@@ -30,9 +58,9 @@ unsafe extern "C" {
 struct Renderer(NonNull<c_void>);
 
 impl Renderer {
-    fn new(rate: i32) -> Option<Self> {
+    fn new(rate: i32, uid: &CStr) -> Option<Self> {
         // The native object is retained for this thread until Drop.
-        NonNull::new(unsafe { ytm_spatial_open(rate) }).map(Self)
+        NonNull::new(unsafe { ytm_spatial_open(rate, uid.as_ptr()) }).map(Self)
     }
 
     fn flush(&self) {
@@ -72,6 +100,7 @@ pub(super) struct SpatialSink {
 impl SpatialSink {
     pub(super) fn open(
         source: Bridge,
+        device_uid: &str,
         failed: Arc<AtomicBool>,
         report: impl Fn() + Send + 'static,
     ) -> Option<Self> {
@@ -79,10 +108,11 @@ impl SpatialSink {
             return None;
         }
         let rate = i32::try_from(source.sample_rate().get()).ok()?;
+        let uid = CString::new(device_uid).ok()?;
         let (ready, started) = bounded(1);
         let (commands, inbox) = unbounded();
         let worker = thread::Builder::new().name("macos-spatial".into()).spawn(move || {
-            let renderer = Renderer::new(rate);
+            let renderer = Renderer::new(rate, &uid);
             if ready.send(renderer.is_some()).is_err() {
                 return;
             }
@@ -151,5 +181,35 @@ fn render(renderer: &Renderer, mut source: Bridge, inbox: Receiver<Command>) -> 
             renderer.enqueue(&samples)?;
             last_enqueue = Instant::now();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_retries_after_reconnecting_to_the_same_output() {
+        let mut recovery = Recovery::default();
+        let now = Instant::now();
+        recovery.failed.store(true, Ordering::Release);
+        assert!(!recovery.can_open(false, now));
+        assert!(!recovery.retry_due(now));
+        assert!(!recovery.can_open(false, now + RETRY_DELAY / 2));
+        assert!(recovery.retry_due(now + RETRY_DELAY));
+        assert!(recovery.can_open(false, now + RETRY_DELAY));
+        assert!(!recovery.retry_due(now + RETRY_DELAY));
+    }
+
+    #[test]
+    fn spatial_failure_does_not_follow_a_change_of_output() {
+        let mut recovery = Recovery::default();
+        let now = Instant::now();
+        recovery.failed.store(true, Ordering::Release);
+        assert!(!recovery.can_open(false, now));
+        assert!(recovery.can_open(true, now));
+        assert!(!recovery.retry_due(now + RETRY_DELAY));
+        recovery.failed.store(true, Ordering::Release);
+        assert!(recovery.can_open(true, now));
     }
 }

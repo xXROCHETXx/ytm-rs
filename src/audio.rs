@@ -1124,7 +1124,7 @@ struct Output {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     spatial: Option<spatial_macos::SpatialSink>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    spatial_failed: Arc<AtomicBool>,
+    spatial_recovery: spatial_macos::Recovery,
     /// The network speakers playing, in place of `sink`.
     remote: Option<destination::Stream>,
     /// The network speakers being connected to (`Destination::key`): a sound card playing
@@ -1179,7 +1179,7 @@ impl Output {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             spatial: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            spatial_failed: Arc::new(AtomicBool::new(false)),
+            spatial_recovery: Default::default(),
             remote: None,
             connecting: None,
             handshake: None,
@@ -1378,6 +1378,8 @@ impl Output {
         }
         // The old device's stream gives our mixer back when it's dropped.
         self.close();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let previous = self.device.take();
         self.device = None;
         status.remote_gone();
         let report = self.reporter(tx);
@@ -1386,12 +1388,13 @@ impl Output {
         };
         let id = device_id(&device);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if matches!(&self.destination, Destination::Local(None))
-            && !self.spatial_failed.load(Ordering::Acquire)
+        if matches!(&self.destination, Destination::Local(_))
+            && self.spatial_recovery.can_open(previous != id, self.checked)
+            && let Ok(rodio::cpal::DeviceId(_, uid)) = device.id()
             && let Some(source) = self.take_source()
         {
             let bridge = Bridge::new(source, self.slot.clone(), status, true);
-            self.spatial = spatial_macos::SpatialSink::open(bridge, self.spatial_failed.clone(), report.clone());
+            self.spatial = spatial_macos::SpatialSink::open(bridge, &uid, self.spatial_recovery.failed.clone(), report.clone());
             if self.spatial.is_some() {
                 status.latency_ms.store(spatial_macos::LATENCY_MS + limiter::LOOKAHEAD_MS, Ordering::Relaxed);
                 status.cast_clock.store(false, Ordering::Relaxed);
@@ -1472,6 +1475,12 @@ impl Output {
             Some((key, ..)) => Some(key),
             None => target(card(&self.destination)).and_then(|d| device_id(&d)),
         };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if want.is_some() && matches!(&self.destination, Destination::Local(_))
+            && self.spatial_recovery.retry_due(self.checked)
+        {
+            return true;
+        }
         want.is_some() && want != self.device
     }
 }
@@ -3382,7 +3391,7 @@ mod tests {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             spatial: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            spatial_failed: Default::default(),
+            spatial_recovery: Default::default(),
             remote: None, connecting: None, handshake: None, remote_retry: true, notice: None, speaker_level: None, device: None, destination: Destination::default(), lost: Default::default(), checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.5);
@@ -3405,7 +3414,7 @@ mod tests {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             spatial: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            spatial_failed: Default::default(),
+            spatial_recovery: Default::default(),
             remote: None, connecting: None, handshake: None, remote_retry: true, notice: None, speaker_level: None, device: None, destination: Destination::default(), lost: Default::default(), checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.25);

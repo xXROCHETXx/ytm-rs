@@ -39,6 +39,10 @@ jobs:
           [[ $REVISION =~ ^[1-9][0-9]{0,3}$ ]]
           tag=$(gh api repos/grapedjuice/ytm-rs/releases/latest --jq .tag_name)
           [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # The reconnect fix is revision 2 of this upstream release.
+          if [[ $tag == v0.4.2 && $REVISION == 1 ]]; then
+            REVISION=2
+          fi
           version="${tag#v}.$REVISION"
           releases=$(gh api "repos/$GITHUB_REPOSITORY/releases")
           if jq -e --arg tag "v$version" 'any(.[]; .tag_name == $tag and .draft == false)' <<< "$releases" >/dev/null; then
@@ -75,6 +79,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           cargo +stable build --locked --release --target aarch64-apple-darwin
           cargo +stable test --locked --target aarch64-apple-darwin update::tests
+          cargo +stable test --locked --target aarch64-apple-darwin spatial_macos::tests
       - name: Package and verify the macOS installer
         run: macos/spatial-dmg.sh target/aarch64-apple-darwin/release/ytm-rs "$YTM_VERSION" dist
       - uses: actions/upload-artifact@v4
