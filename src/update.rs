@@ -60,9 +60,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-const ALL_RELEASES: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases";
-const BY_TAG: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases/tags/v";
-pub const RELEASES: &str = "https://github.com/grapedjuice/ytm-rs/releases";
+const ALL_RELEASES: &str = "https://api.github.com/repos/xXROCHETXx/ytm-rs/releases";
+const BY_TAG: &str = "https://api.github.com/repos/xXROCHETXx/ytm-rs/releases/tags/v";
+pub const RELEASES: &str = "https://github.com/xXROCHETXx/ytm-rs/releases";
 
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
@@ -936,7 +936,11 @@ fn replace_binary(new: &Path, exe: &Path, relaunch: bool) -> bool {
 #[cfg(target_os = "macos")]
 fn replace_bundle(new: &Path, app: &Path, relaunch: bool) -> bool {
     let parent = app.parent().unwrap_or(Path::new("/"));
-    let (tmp, old) = (parent.join(".ytm-rs.app.new"), parent.join(".ytm-rs.app.old"));
+    if !is_spatial_bundle(app) || !is_spatial_bundle(new) {
+        log::warn!("update: expected two Spatial app bundles");
+        return false;
+    }
+    let (tmp, old) = (parent.join(".ytm-rs-spatial.app.new"), parent.join(".ytm-rs-spatial.app.old"));
     if std::env::var_os("YTM_UPDATE_DRYRUN").is_some() {
         log::info!("update (dry run): {} in place of {}", new.display(), app.display());
         return true;
@@ -969,6 +973,16 @@ fn replace_bundle(new: &Path, app: &Path, relaunch: bool) -> bool {
     true
 }
 
+#[cfg(target_os = "macos")]
+fn is_spatial_bundle(app: &Path) -> bool {
+    plist::Value::from_file(app.join("Contents/Info.plist"))
+        .ok()
+        .and_then(|info| info.into_dictionary())
+        .and_then(|mut info| info.remove("CFBundleIdentifier"))
+        .and_then(|id| id.into_string())
+        .as_deref() == Some("io.github.xxrochetxx.ytm-rs-spatial")
+}
+
 /// macOS: the app from a downloaded installer disk image, copied out into `dir`.
 fn open_dmg(dmg: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     let _ = std::fs::remove_dir_all(dir);
@@ -980,6 +994,12 @@ fn open_dmg(dmg: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     let _ = std::process::Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mnt).status();
     let exe = dir.join("ytm-rs.app/Contents/MacOS/ytm-rs");
     anyhow::ensure!(copied.is_ok_and(|s| s.success()) && exe.exists(), "couldn't copy the app out of {}", dmg.display());
+    #[cfg(target_os = "macos")]
+    {
+        anyhow::ensure!(is_spatial_bundle(&dir.join("ytm-rs.app")), "update has the wrong macOS bundle identifier");
+        let signed = Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(dir.join("ytm-rs.app")).status()?;
+        anyhow::ensure!(signed.success(), "update bundle has an invalid signature");
+    }
     Ok(exe)
 }
 

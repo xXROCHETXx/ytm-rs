@@ -1,3 +1,18 @@
+## YT Music Spatial for Apple Silicon
+
+This fork adds native macOS Spatialize Stereo for AirPods on Apple Silicon
+running macOS 12.3 or later. Select the AirPods as the default macOS output, play
+a track, then open the AirPods sound controls to choose a spatial audio mode.
+
+Download the DMG from [this fork's releases](https://github.com/xXROCHETXx/ytm-rs/releases/latest).
+The application keeps its settings in a separate profile and checks updates on
+this fork. The release workflow builds from the latest stable upstream release
+with the spatial changes. It leaves the previous release available when a
+merge, build, or test fails. A fork version adds a fourth number to the
+upstream version, so a fix can be released between upstream updates.
+
+The original project documentation follows.
+
 <div align="center">
   <img src="assets/icon/icon.png" alt="ytm-rs app icon" width="96">
   <h1>ytm-rs</h1>

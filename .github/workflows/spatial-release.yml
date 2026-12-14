@@ -1,0 +1,126 @@
+name: Spatial Audio Release
+
+on:
+  schedule:
+    - cron: '23 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'Fork revision of the current upstream release'
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spatial-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'xXROCHETXx/ytm-rs' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+      upstream_sha: ${{ steps.plan.outputs.upstream_sha }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - name: Check for a new stable release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ inputs.revision || '1' }}
+        run: |
+          set -euo pipefail
+          [[ $REVISION =~ ^[1-9][0-9]{0,3}$ ]]
+          tag=$(gh api repos/grapedjuice/ytm-rs/releases/latest --jq .tag_name)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${tag#v}.$REVISION"
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases")
+          if jq -e --arg tag "v$version" 'any(.[]; .tag_name == $tag and .draft == false)' <<< "$releases" >/dev/null; then
+            exit 0
+          fi
+          sha=$(gh api "repos/grapedjuice/ytm-rs/commits/$tag" --jq .sha)
+          [[ $sha =~ ^[0-9a-f]{40}$ ]]
+          printf 'upstream_tag=%s\nupstream_sha=%s\nversion=%s\n' "$tag" "$sha" "$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: macos-15
+    timeout-minutes: 50
+    outputs:
+      source_tree: ${{ steps.source.outputs.source_tree }}
+    env:
+      UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+      UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
+      MACOSX_DEPLOYMENT_TARGET: '12.3'
+      YTM_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge the stable upstream source
+        id: source
+        run: |
+          macos/prepare-spatial-source.sh "$UPSTREAM_TAG" "$UPSTREAM_SHA"
+          printf 'source_tree=%s\n' "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - name: Build and test on Apple Silicon
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release --target aarch64-apple-darwin
+          cargo +stable test --locked --target aarch64-apple-darwin update::tests
+      - name: Package and verify the macOS installer
+        run: macos/spatial-dmg.sh target/aarch64-apple-darwin/release/ytm-rs "$YTM_VERSION" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spatial-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+      UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      SOURCE_TREE: ${{ needs.build.outputs.source_tree }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: spatial-dmg
+          path: dist
+      - name: Tag the tested source and publish its installer
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            git fetch --no-tags origin "refs/tags/$tag"
+            [[ $(git rev-parse 'FETCH_HEAD^{tree}') == "$SOURCE_TREE" ]]
+          else
+            macos/prepare-spatial-source.sh "$UPSTREAM_TAG" "$UPSTREAM_SHA"
+            [[ $(git rev-parse 'HEAD^{tree}') == "$SOURCE_TREE" ]]
+            git push origin "HEAD:refs/tags/$tag"
+          fi
+
+          asset="dist/ytm-rs-setup-$VERSION-macos-aarch64.dmg"
+          [[ -s $asset ]]
+          mapfile -t drafts < <(
+            gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq               ".[] | select(.tag_name == \"$tag\" and .draft) | .id"
+          )
+          if (( ${#drafts[@]} > 0 )); then
+            gh release upload "$tag" "$asset" --clobber
+          else
+            printf 'Upstream release: https://github.com/grapedjuice/ytm-rs/releases/tag/%s\n\nTested source tree: `%s`\n\nBuild for Apple Silicon with the AirPods spatial renderer and its buffered audio queue.\n' "$UPSTREAM_TAG" "$SOURCE_TREE" > release-notes.md
+            gh release create "$tag" "$asset" --draft --verify-tag --title "YT Music Spatial $VERSION" --notes-file release-notes.md
+          fi
+          gh release edit "$tag" --draft=false --latest

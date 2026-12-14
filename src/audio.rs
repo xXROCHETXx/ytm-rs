@@ -24,6 +24,9 @@ pub mod spectrum;
 pub mod stereo;
 pub mod tempo;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod spatial_macos;
+
 pub enum AudioCmd {
     /// A decoder is ready for playback generation `generation`; stale generations are dropped.
     /// A decoder started mid-song (`at` > 0) is the seekable kind.
@@ -1118,6 +1121,10 @@ struct Output {
     /// Our mixer's output while no device has it; the device's `Bridge` holds it.
     slot: Arc<std::sync::Mutex<Option<MixerSource>>>,
     sink: Option<MixerDeviceSink>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    spatial: Option<spatial_macos::SpatialSink>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    spatial_failed: Arc<AtomicBool>,
     /// The network speakers playing, in place of `sink`.
     remote: Option<destination::Stream>,
     /// The network speakers being connected to (`Destination::key`): a sound card playing
@@ -1169,6 +1176,10 @@ impl Output {
             mixer,
             slot: Arc::new(std::sync::Mutex::new(Some(source))),
             sink: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            spatial: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            spatial_failed: Arc::new(AtomicBool::new(false)),
             remote: None,
             connecting: None,
             handshake: None,
@@ -1190,13 +1201,31 @@ impl Output {
 
     /// Whether something's taking the mixer's samples, so what's done to a player happens.
     fn pulled(&self) -> bool {
-        self.sink.is_some() || self.remote.is_some()
+        self.sink.is_some() || self.remote.is_some() || self.uses_spatial()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn uses_spatial(&self) -> bool {
+        self.spatial.is_some()
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    fn uses_spatial(&self) -> bool {
+        false
+    }
+
+    fn close_local(&mut self) {
+        self.sink = None;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.spatial = None;
+        }
     }
 
     /// Lets go of the device or speaker. A handshake still going is forgotten: its session
     /// is dropped when it comes.
     fn close(&mut self) {
-        self.sink = None;
+        self.close_local();
         self.remote = None;
         self.connecting = None;
     }
@@ -1214,8 +1243,16 @@ impl Output {
     /// Drops what the speaker has buffered, so a pause, seek or new song is heard now
     /// rather than their `Kind::latency` later. A sound card's buffer is too short to matter.
     fn flush(&self) {
+        self.flush_spatial();
         if let Some(a) = &self.remote {
             a.flush();
+        }
+    }
+
+    fn flush_spatial(&self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(spatial) = &self.spatial {
+            spatial.flush();
         }
     }
 
@@ -1271,7 +1308,7 @@ impl Output {
             }
         };
         // The sound card that played meanwhile gives the mixer back.
-        self.sink = None;
+        self.close_local();
         // Failing from here, the sound card stands in, and isn't left to try them again
         // (and fail again) at once: `open` would otherwise connect anew.
         let Some(source) = self.take_source() else {
@@ -1348,6 +1385,21 @@ impl Output {
             return false;
         };
         let id = device_id(&device);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if matches!(&self.destination, Destination::Local(None))
+            && !self.spatial_failed.load(Ordering::Acquire)
+            && let Some(source) = self.take_source()
+        {
+            let bridge = Bridge::new(source, self.slot.clone(), status, true);
+            self.spatial = spatial_macos::SpatialSink::open(bridge, self.spatial_failed.clone(), report.clone());
+            if self.spatial.is_some() {
+                status.latency_ms.store(spatial_macos::LATENCY_MS + limiter::LOOKAHEAD_MS, Ordering::Relaxed);
+                status.cast_clock.store(false, Ordering::Relaxed);
+                log::info!("audio: experimental AVFoundation spatial output on {id:?}");
+                self.device = id;
+                return true;
+            }
+        }
         let on_error = move |e: rodio::cpal::StreamError| {
             log::warn!("audio: output device error: {e}");
             report();
@@ -2158,6 +2210,7 @@ fn run(
                 }
                 let heard = output.pulled();
                 put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard);
+                output.flush_spatial();
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
                 status.set_position(at.as_millis() as u64);
                 wake();
@@ -2340,6 +2393,7 @@ fn run(
                 // which would wait on the download inside the device's callback.
                 let in_place = seekable && shared.as_ref().is_none_or(|s| !s.feed || s.is_complete());
                 if in_place && output.pulled() && !output.casting() && player.try_seek(pos).is_ok() {
+                    output.flush_spatial();
                     log::debug!("audio: seek to {pos:?} in place");
                     position_start = pos;
                     status.set_position(pos.as_millis() as u64);
@@ -3324,7 +3378,12 @@ mod tests {
         use std::num::NonZero;
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         // Let go of while paused: nothing pulls the mixer.
-        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, remote: None, connecting: None, handshake: None, remote_retry: true, notice: None, speaker_level: None, device: None, destination: Destination::default(), lost: Default::default(), checked: Instant::now() };
+        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            spatial: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            spatial_failed: Default::default(),
+            remote: None, connecting: None, handshake: None, remote_retry: true, notice: None, speaker_level: None, device: None, destination: Destination::default(), lost: Default::default(), checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.5);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.0; 96_000]));
@@ -3342,7 +3401,12 @@ mod tests {
         use std::num::NonZero;
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         // Playing, through a device that stopped pulling before it reported itself gone.
-        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(None)), sink: None, remote: None, connecting: None, handshake: None, remote_retry: true, notice: None, speaker_level: None, device: None, destination: Destination::default(), lost: Default::default(), checked: Instant::now() };
+        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(None)), sink: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            spatial: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            spatial_failed: Default::default(),
+            remote: None, connecting: None, handshake: None, remote_retry: true, notice: None, speaker_level: None, device: None, destination: Destination::default(), lost: Default::default(), checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.25);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.5; 96_000]));
