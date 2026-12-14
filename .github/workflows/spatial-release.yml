@@ -1,6 +1,9 @@
 name: Spatial Audio Release
 
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/spatial-release.yml']
   schedule:
     - cron: '23 */4 * * *'
   workflow_dispatch:
