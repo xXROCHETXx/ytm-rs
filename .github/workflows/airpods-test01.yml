@@ -1,0 +1,79 @@
+name: Package tested AirPods build
+on:
+  push:
+    branches: [airpods-test01]
+    paths: [.github/workflows/airpods-test01.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: airpods-test01-archive
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.3'
+      YTM_TEST01: '1'
+      SOURCE_REVISION: '65142d15c1c9b76c75e51e05231e0e4fe94bc1b5'
+      TAG: airpods-test01-macos
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '65142d15c1c9b76c75e51e05231e0e4fe94bc1b5'
+          persist-credentials: false
+      - name: Compile for Apple Silicon
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-darwin
+          cargo +1.100.1 build --locked --release --target aarch64-apple-darwin
+      - name: Package and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=dist/ytm-rs.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m 755 target/aarch64-apple-darwin/release/ytm-rs "$app/Contents/MacOS/test01"
+          python3 - "$app/Contents/Info.plist" <<'PY'
+          import plistlib
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+          info = plistlib.loads(Path("macos/Info.plist").read_bytes().replace(b"@VERSION@", version.encode()))
+          info.update(
+              CFBundleIdentifier="local.ytm-rs.test01",
+              CFBundleExecutable="test01",
+              CFBundleName="YT Music",
+              CFBundleDisplayName="YT Music",
+              LSMinimumSystemVersion="12.3",
+          )
+          info.pop("CFBundleIconFile", None)
+          info.pop("CFBundleURLTypes", None)
+          Path(sys.argv[1]).write_bytes(plistlib.dumps(info))
+          PY
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          test "$(lipo -archs "$app/Contents/MacOS/test01")" = arm64
+          cd dist
+          zip -Xqry ytm-rs-airpods-test01-macos-arm64.zip ytm-rs.app
+          unzip -q ytm-rs-airpods-test01-macos-arm64.zip -d verification
+          codesign --verify --strict verification/ytm-rs.app
+          shasum -a 256 ytm-rs-airpods-test01-macos-arm64.zip > SHA256SUMS
+      - name: Publish as a separate prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            exit 0
+          fi
+          gh release create "$TAG" \
+            dist/ytm-rs-airpods-test01-macos-arm64.zip dist/SHA256SUMS \
+            --target "$SOURCE_REVISION" --prerelease --latest=false \
+            --title 'AirPods Test01 for macOS (Apple Silicon)' \
+            --notes 'Rebuilt on GitHub from the preserved Test01 source. Uses the original isolated Test01 profile and disables automatic updates. This archive contains only the app bundle.'
