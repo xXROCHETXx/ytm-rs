@@ -30,25 +30,28 @@ static const int32_t QueueMilliseconds = 400;
 }
 @end
 
-static bool IsBluetoothOutput(NSString *uid) {
-    if (!uid) return false;
+static NSString *DefaultBluetoothOutputUID(void) {
     AudioObjectPropertyAddress address = {
-        kAudioHardwarePropertyTranslateUIDToDevice,
+        kAudioHardwarePropertyDefaultOutputDevice,
         kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
     };
-    CFStringRef deviceUID = (__bridge CFStringRef)uid;
     AudioDeviceID device = kAudioObjectUnknown;
     UInt32 size = sizeof(device);
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address,
-        sizeof(deviceUID), &deviceUID, &size, &device) || device == kAudioObjectUnknown) {
-        return false;
-    }
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, &device) ||
+        device == kAudioObjectUnknown) return nil;
 
     address.mSelector = kAudioDevicePropertyTransportType;
     UInt32 transport = 0;
     size = sizeof(transport);
-    return AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &transport) == noErr &&
-        (transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE);
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &transport) ||
+        (transport != kAudioDeviceTransportTypeBluetooth &&
+         transport != kAudioDeviceTransportTypeBluetoothLE)) return nil;
+
+    address.mSelector = kAudioDevicePropertyDeviceUID;
+    CFStringRef uid = NULL;
+    size = sizeof(uid);
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &uid)) return nil;
+    return CFBridgingRelease(uid);
 }
 
 static OSStatus CreateStereoFormat(int32_t rate, CMAudioFormatDescriptionRef *format) {
@@ -81,12 +84,11 @@ static CMSampleBufferRef CreateStereoBuffer(CMAudioFormatDescriptionRef format, 
     return status ? NULL : buffer;
 }
 
-void *ytm_spatial_open(int32_t sampleRate, const char *deviceUID) {
+void *ytm_spatial_open(int32_t sampleRate) {
     @autoreleasepool {
         if (@available(macOS 12.3, *)) {
-            if (!deviceUID || sampleRate < 1000) return NULL;
-            NSString *uid = [NSString stringWithUTF8String:deviceUID];
-            if (!IsBluetoothOutput(uid)) return NULL;
+            NSString *uid = DefaultBluetoothOutputUID();
+            if (!uid || sampleRate < 1000) return NULL;
 
             YTMSpatialRenderer *output = [YTMSpatialRenderer new];
             atomic_init(&output->needsFlush, false);
