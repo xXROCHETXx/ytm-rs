@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.3'
@@ -35,27 +35,19 @@ jobs:
         run: |
           set -euo pipefail
           app=dist/ytm-rs.app
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          install -m 755 target/aarch64-apple-darwin/release/ytm-rs "$app/Contents/MacOS/test01"
-          python3 - "$app/Contents/Info.plist" <<'PY'
-          import plistlib
-          import sys
-          import tomllib
-          from pathlib import Path
-
-          version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
-          info = plistlib.loads(Path("macos/Info.plist").read_bytes().replace(b"@VERSION@", version.encode()))
-          info.update(
-              CFBundleIdentifier="local.ytm-rs.test01",
-              CFBundleExecutable="test01",
-              CFBundleName="YT Music",
-              CFBundleDisplayName="YT Music",
-              LSMinimumSystemVersion="12.3",
-          )
-          info.pop("CFBundleIconFile", None)
-          info.pop("CFBundleURLTypes", None)
-          Path(sys.argv[1]).write_bytes(plistlib.dumps(info))
-          PY
+          version=$(awk '$1 == "version" {gsub(/"/,"",$3); print $3; exit}' Cargo.toml)
+          test -n "$version"
+          sh macos/bundle.sh target/aarch64-apple-darwin/release/ytm-rs "$version" dist
+          mv "$app/Contents/MacOS/ytm-rs" "$app/Contents/MacOS/test01"
+          info="$app/Contents/Info.plist"
+          plutil -replace CFBundleExecutable -string test01 "$info"
+          plutil -replace CFBundleIdentifier -string local.ytm-rs.test01 "$info"
+          plutil -replace LSMinimumSystemVersion -string 12.3 "$info"
+          if plutil -extract CFBundleURLTypes xml1 -o - "$info" >/dev/null 2>&1; then
+            plutil -remove CFBundleURLTypes "$info"
+          fi
+          test -s "$app/Contents/Resources/ytm-rs.icns"
+          test "$(plutil -extract CFBundleIconFile raw "$info")" = ytm-rs
           codesign --force --sign - "$app"
           codesign --verify --strict "$app"
           test "$(lipo -archs "$app/Contents/MacOS/test01")" = arm64
@@ -63,6 +55,7 @@ jobs:
           zip -Xqry ytm-rs-airpods-test01-macos-arm64.zip ytm-rs.app
           unzip -q ytm-rs-airpods-test01-macos-arm64.zip -d verification
           codesign --verify --strict verification/ytm-rs.app
+          cmp ytm-rs.app/Contents/Resources/ytm-rs.icns verification/ytm-rs.app/Contents/Resources/ytm-rs.icns
           shasum -a 256 ytm-rs-airpods-test01-macos-arm64.zip > SHA256SUMS
       - name: Publish as a separate prerelease
         env:
