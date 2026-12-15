@@ -146,6 +146,10 @@ pub fn launch_nightly(saved: Option<&str>, last_version: Option<&str>, current_v
 /// beside the exe, or on Linux `install.sh` its `install.txt`), or on macOS runs from
 /// an app bundle that isn't the portable one, so it's safe to update in place.
 pub fn installed() -> bool {
+    // This experimental bundle must never replace itself with an upstream release.
+    if option_env!("YTM_TEST01").is_some() {
+        return false;
+    }
     if std::env::var_os("YTM_UPDATE_FORCE").is_some() {
         return true;
     }

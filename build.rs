@@ -9,6 +9,9 @@ fn main() {
     // older macOS, which it checks before tapping.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,CoreAudio");
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+            spatial_macos();
+        }
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -20,6 +23,39 @@ fn main() {
             .set_manifest(MANIFEST)
             .compile()
             .expect("failed to embed Windows icon");
+    }
+}
+
+fn spatial_macos() {
+    const SOURCE: &str = "src/audio/spatial_macos.m";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
+
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let object = out.join("ytm_spatial.o");
+    let library = out.join("libytm_spatial.a");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    let min_version = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".into());
+    let deployment_flag = format!("-mmacosx-version-min={min_version}");
+    let compiled = std::process::Command::new("xcrun")
+        .args(["--sdk", "macosx", "clang", "-arch", "arm64", &deployment_flag,
+            "-fobjc-arc", "-c", SOURCE, "-o"])
+        .arg(&object)
+        .status()
+        .expect("couldn't run clang for the macOS audio output");
+    assert!(compiled.success(), "couldn't compile the macOS audio output");
+    let archived = std::process::Command::new("xcrun")
+        .args(["--sdk", "macosx", "libtool", "-static", "-o"])
+        .arg(library)
+        .arg(object)
+        .status()
+        .expect("couldn't run libtool for the macOS audio output");
+    assert!(archived.success(), "couldn't archive the macOS audio output");
+
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=ytm_spatial");
+    for framework in ["AVFoundation", "CoreMedia", "Foundation"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
     }
 }
 

@@ -151,8 +151,8 @@ fn main() -> eframe::Result {
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
     ui::init_titlebar(&data_dir());
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("YT Music")
-        .with_app_id("ytm-rs")
+        .with_title("test01")
+        .with_app_id("test01")
         .with_inner_size(DEFAULT_SIZE)
         .with_min_inner_size(MIN_SIZE)
         // Windows, and Linux where the desktop draws none: the app draws its own title
@@ -205,7 +205,7 @@ fn main() -> eframe::Result {
     // `swap_buffers` an hour in) isn't one at start-up and shouldn't switch renderers.
     let started = std::cell::Cell::new(false);
     let run = eframe::run_native(
-        "ytm-rs",
+        "test01",
         options,
         Box::new(|cc| {
             started.set(true);
@@ -626,6 +626,10 @@ fn settle_window_system() {
 }
 
 pub fn data_dir() -> std::path::PathBuf {
+    if option_env!("YTM_TEST01").is_some() {
+        return directories::ProjectDirs::from("", "", "test01")
+            .expect("no home directory").data_dir().to_path_buf();
+    }
     if let Some(d) = std::env::var_os("YTM_DATA_DIR") {
         return d.into();
     }

@@ -128,7 +128,7 @@ mod imp {
 
     pub fn set(on: bool, exe: &Path) -> anyhow::Result<()> {
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("no home folder"))?;
-        let file = home.join("Library/LaunchAgents/io.github.grapedjuice.ytm-rs.plist");
+        let file = home.join("Library/LaunchAgents/local.ytm-rs.test01.plist");
         let args = match crate::update::bundle_of(exe) {
             // Unmoved out of quarantine, it runs from a random copy that's gone next time.
             Some(app) if on && app.to_string_lossy().contains("/AppTranslocation/") => {
@@ -209,7 +209,7 @@ fn launch_agent(args: &[String]) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\">\n<dict>\n\
-         \t<key>Label</key>\n\t<string>io.github.grapedjuice.ytm-rs</string>\n\
+         \t<key>Label</key>\n\t<string>local.ytm-rs.test01</string>\n\
          \t<key>ProgramArguments</key>\n\t<array>\n{args}\t</array>\n\
          \t<key>RunAtLoad</key>\n\t<true/>\n\
          </dict>\n</plist>\n"
